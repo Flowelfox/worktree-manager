@@ -1,38 +1,65 @@
 #!/usr/bin/env bash
-# wt - Git Worktree Manager with tmux/Claude Code integration
-# https://gitlab.com/flowelfox/worktree-manager
+# wt - Git Worktree Manager with tmux integration
+# https://github.com/Flowelfox/worktree-manager
 
 set -euo pipefail
 
-WT_VERSION="1.0.0"
+WT_VERSION="1.1.0"
 WT_INSTALL_DIR="${HOME}/.local/bin"
 WT_COMPLETION_DIR="${HOME}/.local/share/bash-completion/completions"
+WT_WRAPPER_DIR="${HOME}/.local/share/wt"
 
-# Colors (using $'...' for proper escape interpretation)
-RED=$'\033[0;31m'
-GREEN=$'\033[0;32m'
-YELLOW=$'\033[0;33m'
-BLUE=$'\033[0;34m'
-BOLD=$'\033[1m'
-NC=$'\033[0m' # No Color
+# Colors only when stderr is a terminal (all messages go to stderr) and NO_COLOR is unset.
+if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
+    RED=$'\033[0;31m'
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    BLUE=$'\033[0;34m'
+    BOLD=$'\033[1m'
+    NC=$'\033[0m'
+else
+    RED="" GREEN="" YELLOW="" BLUE="" BOLD="" NC=""
+fi
 
-# Valid branch type prefixes
-VALID_TYPES="feature|fix|docs|hotfix|tech-debt"
+# Settings that may come from the user config, the repo config or the environment.
+WT_CONFIG_KEYS=(
+    WT_AUTO_INSTALL
+    WT_INSTALL_COMMAND
+    WT_INSTALL_NICE
+    WT_DEFAULT_BASE
+    WT_FETCH
+    WT_BRANCH_TYPES
+)
+
+# Settings given as environment variables, captured once at startup so that
+# reloading the config files can never mistake file values for environment ones.
+declare -A WT_FROM_ENV=()
+for _wt_key in "${WT_CONFIG_KEYS[@]}"; do
+    if [[ -n "${!_wt_key+x}" ]]; then
+        WT_FROM_ENV[$_wt_key]="${!_wt_key}"
+    fi
+done
+unset _wt_key
+
+# Main repository root, set by wt_setup.
+REPO_ROOT=""
 
 #######################################
 # Utility Functions
 #######################################
 
+# Messages go to stderr: stdout is reserved for data (paths, list output),
+# so the shell wrapper and scripts can capture it reliably.
 log_info() {
-    printf '%s\n' "${BLUE}ℹ${NC} $1"
+    printf '%s\n' "${BLUE}ℹ${NC} $1" >&2
 }
 
 log_success() {
-    printf '%s\n' "${GREEN}✓${NC} $1"
+    printf '%s\n' "${GREEN}✓${NC} $1" >&2
 }
 
 log_warn() {
-    printf '%s\n' "${YELLOW}⚠${NC} $1"
+    printf '%s\n' "${YELLOW}⚠${NC} $1" >&2
 }
 
 log_error() {
@@ -44,201 +71,492 @@ die() {
     exit 1
 }
 
+is_interactive() {
+    [[ -t 0 ]]
+}
+
+# confirm <prompt> [assume_yes]
+# Without a terminal there is nobody to answer, so fail with a hint instead of
+# guessing or hanging.
 confirm() {
     local prompt="$1"
-    local response
-    read -r -p "$prompt [y/N] " response
-    [[ "$response" =~ ^[Yy]$ ]]
-}
+    local assume_yes="${2:-false}"
+    local response=""
 
-#######################################
-# Core Functions
-#######################################
-
-wt_check_deps() {
-    # Check for wtp on first use that requires it
-    if ! command -v wtp &>/dev/null; then
-        log_warn "wtp is not installed (used for some advanced features)"
-        if command -v npm &>/dev/null; then
-            if confirm "Install wtp via npm?"; then
-                npm install -g wtp
-                log_success "wtp installed"
-            fi
-        else
-            log_warn "npm not found. Some features may be limited."
-        fi
+    if [[ "$assume_yes" == true ]]; then
+        return 0
     fi
+    if ! is_interactive; then
+        die "${prompt} Confirmation needed but there is no terminal: re-run with -y/--yes."
+    fi
+    read -r -p "$prompt [y/N] " response || return 1
+    [[ "$response" =~ ^[Yy]([Ee][Ss])?$ ]]
 }
+
+# ask <prompt> <default>: read a line from the terminal, or use the default.
+ask() {
+    local prompt="$1"
+    local default="$2"
+    local response=""
+
+    if is_interactive; then
+        read -r -p "$prompt" response || response=""
+    fi
+    printf '%s' "${response:-$default}"
+}
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+# to_bool <value>: normalise a boolean setting, fail on anything else.
+to_bool() {
+    case "${1,,}" in
+        true | 1 | yes | on) echo true ;;
+        false | 0 | no | off | "") echo false ;;
+        *) return 1 ;;
+    esac
+}
+
+#######################################
+# Configuration
+#######################################
+
+wt_user_config_file() {
+    printf '%s\n' "${WT_CONFIG:-${XDG_CONFIG_HOME:-${HOME}/.config}/wt/config}"
+}
+
+wt_is_config_key() {
+    local key
+    for key in "${WT_CONFIG_KEYS[@]}"; do
+        if [[ "$key" == "$1" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Parse KEY=value lines. Files are read, never sourced: only known WT_* keys
+# are accepted, values may be quoted, and unquoted values may end in a comment.
+wt_load_config_file() {
+    local file="$1"
+    local line key value
+
+    if [[ ! -f "$file" ]]; then
+        return 0
+    fi
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="$(trim "$line")"
+        if [[ -z "$line" || "$line" == \#* ]]; then
+            continue
+        fi
+        if [[ ! "$line" =~ ^(WT_[A-Z_]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            continue
+        fi
+        key="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]}"
+
+        if [[ "$value" =~ ^\"([^\"]*)\" || "$value" =~ ^\'([^\']*)\' ]]; then
+            value="${BASH_REMATCH[1]}"
+        else
+            value="$(trim "${value%%[[:space:]]#*}")"
+        fi
+
+        if ! wt_is_config_key "$key"; then
+            log_warn "Ignoring unknown setting ${key} in ${file}"
+            continue
+        fi
+        printf -v "$key" '%s' "$value"
+    done <"$file"
+}
+
+# Precedence (lowest to highest): defaults, user config, repo config,
+# environment variables, command-line flags.
+wt_load_config() {
+    local repo_root="${1:-}"
+    local key value
+
+    WT_AUTO_INSTALL=true
+    WT_INSTALL_COMMAND=""
+    WT_INSTALL_NICE=""
+    WT_DEFAULT_BASE=""
+    WT_FETCH=false
+    WT_BRANCH_TYPES=""
+
+    wt_load_config_file "$(wt_user_config_file)"
+    if [[ -n "$repo_root" ]]; then
+        wt_load_config_file "${repo_root}/.worktrees/.wt-config"
+    fi
+
+    for key in "${!WT_FROM_ENV[@]}"; do
+        printf -v "$key" '%s' "${WT_FROM_ENV[$key]}"
+    done
+
+    for key in WT_AUTO_INSTALL WT_FETCH; do
+        value="$(to_bool "${!key}")" || die "${key} must be true or false (got '${!key}')"
+        printf -v "$key" '%s' "$value"
+    done
+
+    if [[ -n "$WT_INSTALL_NICE" && ! "$WT_INSTALL_NICE" =~ ^([0-9]|1[0-9])$ ]]; then
+        die "WT_INSTALL_NICE must be a number from 0 to 19 (got '${WT_INSTALL_NICE}')"
+    fi
+
+    WT_BRANCH_TYPES="${WT_BRANCH_TYPES//,/ }"
+    local type
+    for type in $WT_BRANCH_TYPES; do
+        if [[ ! "$type" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            die "Invalid branch type '${type}' in WT_BRANCH_TYPES"
+        fi
+    done
+}
+
+#######################################
+# Repository helpers
+#######################################
 
 wt_find_repo_root() {
-    local root
-    root="$(git rev-parse --show-toplevel 2>/dev/null)" || die "Not in a git repository"
+    local common
+    common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+        die "Not in a git repository"
 
-    # If we're inside a worktree (.worktrees/), get the main repo root
-    if [[ "$root" =~ \.worktrees/[^/]+$ ]]; then
-        # We're inside a worktree, go up to main repo
-        root="$(dirname "$(dirname "$root")")"
+    # The main worktree is the parent of the shared .git directory, wherever
+    # we are (main checkout, a .worktrees/ checkout or any other linked worktree).
+    if [[ "$(basename "$common")" == ".git" ]]; then
+        dirname "$common"
+    else
+        git rev-parse --show-toplevel 2>/dev/null || die "Not in a git work tree"
     fi
-
-    echo "$root"
 }
 
 wt_is_inside_worktree() {
-    local root
-    root="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
-    [[ "$root" =~ \.worktrees/[^/]+$ ]]
+    local git_dir common
+    git_dir="$(git rev-parse --path-format=absolute --git-dir 2>/dev/null)" || return 1
+    common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+    [[ "$git_dir" != "$common" ]]
+}
+
+# Resolve the repo root and load its configuration.
+wt_setup() {
+    REPO_ROOT="$(wt_find_repo_root)"
+    wt_load_config "$REPO_ROOT"
 }
 
 wt_get_repo_name() {
-    basename "$(wt_find_repo_root)"
+    basename "$REPO_ROOT"
 }
 
 wt_ensure_init() {
-    local repo_root
-    repo_root="$(wt_find_repo_root)"
-
-    if [[ ! -d "${repo_root}/.worktrees" ]]; then
+    if [[ ! -d "${REPO_ROOT}/.worktrees" ]]; then
         log_info "Initializing .worktrees/ directory..."
-        wt_init
+        wt_init_files
+        wt_load_config "$REPO_ROOT"
     fi
 }
 
+# With WT_BRANCH_TYPES set, "type/rest" becomes "rest"; "/" always becomes "-".
 wt_branch_to_dir() {
     local branch="$1"
-    # Remove type prefix (feature/, fix/, etc.) and convert / to -
-    echo "$branch" | sed -E 's|^[^/]+/||' | tr '/' '-'
+    local type
+
+    for type in $WT_BRANCH_TYPES; do
+        if [[ "$branch" == "${type}/"?* ]]; then
+            branch="${branch#"${type}"/}"
+            break
+        fi
+    done
+    printf '%s\n' "${branch//\//-}"
 }
 
 wt_validate_branch_type() {
     local branch="$1"
-    if ! echo "$branch" | grep -qE "^(${VALID_TYPES})/"; then
-        die "Invalid branch type. Must start with: ${VALID_TYPES//|/, }"
+    local type
+
+    if [[ -z "$WT_BRANCH_TYPES" ]]; then
+        return 0
     fi
-}
-
-wt_detect_package_manager() {
-    local worktree_path="$1"
-
-    if [[ -f "${worktree_path}/package.json" ]]; then
-        if [[ -f "${worktree_path}/pnpm-lock.yaml" ]]; then
-            echo "pnpm install"
-        elif [[ -f "${worktree_path}/yarn.lock" ]]; then
-            echo "yarn install"
-        elif [[ -f "${worktree_path}/bun.lockb" ]]; then
-            echo "bun install"
-        else
-            echo "npm install"
+    for type in $WT_BRANCH_TYPES; do
+        if [[ "$branch" == "${type}/"?* ]]; then
+            return 0
         fi
-    elif [[ -f "${worktree_path}/pyproject.toml" ]]; then
-        if grep -q "poetry" "${worktree_path}/pyproject.toml" 2>/dev/null; then
-            echo "poetry install"
-        elif [[ -f "${worktree_path}/uv.lock" ]]; then
-            echo "uv sync"
-        else
-            echo "pip install -e ."
-        fi
-    elif [[ -f "${worktree_path}/Cargo.toml" ]]; then
-        echo "cargo build"
-    elif [[ -f "${worktree_path}/go.mod" ]]; then
-        echo "go mod download"
-    elif [[ -f "${worktree_path}/Gemfile" ]]; then
-        echo "bundle install"
-    else
-        echo ""
-    fi
+    done
+    die "Invalid branch type. Must start with one of: ${WT_BRANCH_TYPES// /, } (or pass --no-validate)"
 }
 
-wt_run_hook() {
-    local hook_name="$1"
-    local worktree_path="$2"
-    local branch="$3"
-    local repo_root
-    repo_root="$(wt_find_repo_root)"
-
-    local hook_file="${repo_root}/.worktrees/.wt-hooks.d/${hook_name}.sh"
-
-    if [[ -x "$hook_file" ]]; then
-        log_info "Running ${hook_name} hook..." >&2
-        "$hook_file" "$worktree_path" "$branch"
-    fi
+wt_local_branch_exists() {
+    git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$1"
 }
 
-wt_copy_files() {
-    local worktree_path="$1"
-    local repo_root
-    repo_root="$(wt_find_repo_root)"
-
-    local copy_file="${repo_root}/.worktrees/.wt-copy"
-
-    if [[ -f "$copy_file" ]]; then
-        while IFS= read -r pattern || [[ -n "$pattern" ]]; do
-            # Skip empty lines and comments
-            [[ -z "$pattern" || "$pattern" =~ ^# ]] && continue
-
-            # Expand glob and copy matching files
-            for file in ${repo_root}/${pattern}; do
-                if [[ -f "$file" ]]; then
-                    local filename
-                    filename="$(basename "$file")"
-
-                    # Skip .git directory/file
-                    [[ "$filename" == ".git" ]] && continue
-
-                    cp "$file" "${worktree_path}/${filename}"
-                    log_info "Copied ${filename}"
-                fi
-            done
-        done < "$copy_file"
-    fi
-}
-
-wt_tmux_open() {
-    local worktree_path="$1"
-    local branch="$2"
-    local repo_name
-    repo_name="$(wt_get_repo_name)"
-    local pane_title="${repo_name}:${branch}"
-
-    # Rename tmux pane if inside tmux
-    if [[ -n "${TMUX:-}" ]]; then
-        tmux select-pane -T "$pane_title"
-        log_info "Renamed tmux pane to: ${pane_title}" >&2
-    fi
-
-    log_success "Opening: ${worktree_path}" >&2
-
-    # Print path to stdout (shell wrapper will cd to it)
-    printf '%s\n' "$worktree_path"
-}
-
-wt_close_tmux_window() {
+# Print "<remote>/<branch>" for the first remote that has the branch (origin first).
+wt_find_remote_branch() {
     local branch="$1"
-    local repo_name
-    repo_name="$(wt_get_repo_name)"
-    local window_name="${repo_name}:${branch}"
+    local remote
 
-    if [[ -n "${TMUX:-}" ]]; then
-        if tmux list-windows -F '#{window_name}' | grep -qF "$window_name"; then
-            log_info "Closing tmux window: ${window_name}"
-            tmux kill-window -t "$window_name" 2>/dev/null || true
+    while IFS= read -r remote; do
+        if [[ -n "$remote" ]] &&
+            git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/${remote}/${branch}"; then
+            printf '%s\n' "${remote}/${branch}"
+            return 0
         fi
-    fi
+    done < <(git -C "$REPO_ROOT" remote | awk '$0 == "origin" { print; next } { rest[++n] = $0 } END { for (i = 1; i <= n; i++) print rest[i] }')
+    return 1
+}
+
+wt_fetch() {
+    log_info "Fetching remotes..."
+    git -C "$REPO_ROOT" fetch --all --prune --quiet >&2 || die "git fetch failed"
 }
 
 wt_get_worktree_branch() {
+    git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null || true
+}
+
+wt_write_meta() {
     local worktree_path="$1"
-    git -C "$worktree_path" rev-parse --abbrev-ref HEAD 2>/dev/null
+    local base="$2"
+
+    printf '{\n  "base": "%s",\n  "created": "%s"\n}\n' \
+        "$(json_escape "$base")" "$(date -Iseconds)" >"${worktree_path}/.wt-meta.json"
 }
 
 wt_read_meta() {
     local worktree_path="$1"
     local key="$2"
     local meta_file="${worktree_path}/.wt-meta.json"
+    local value
 
-    if [[ -f "$meta_file" ]]; then
-        # Simple JSON parsing without jq dependency
-        grep -o "\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$meta_file" | \
-            sed -E 's/.*"([^"]+)"$/\1/'
+    if [[ ! -f "$meta_file" ]]; then
+        return 0
+    fi
+    value="$(sed -nE "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*\"((\\\\.|[^\"\\\\])*)\".*/\\1/p" "$meta_file" | head -n1)"
+    value="${value//\\\"/\"}"
+    value="${value//\\\\/\\}"
+    printf '%s\n' "$value"
+}
+
+# Emit "<path>\t<branch>" for every worktree under .worktrees/ (branch is empty when detached).
+wt_managed_worktrees() {
+    local line path="" branch=""
+    local prefix="${REPO_ROOT}/.worktrees/"
+
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*)
+                path="${line#worktree }"
+                branch=""
+                ;;
+            "branch "*)
+                branch="${line#branch }"
+                branch="${branch#refs/heads/}"
+                ;;
+            "")
+                if [[ -n "$path" && "$path" == "$prefix"* ]]; then
+                    printf '%s\t%s\n' "$path" "$branch"
+                fi
+                path=""
+                branch=""
+                ;;
+        esac
+    done < <(git -C "$REPO_ROOT" worktree list --porcelain; echo)
+}
+
+wt_worktree_path() {
+    local name="$1"
+    local worktree_path="${REPO_ROOT}/.worktrees/${name}"
+
+    if [[ -z "$name" || "$name" == */* || ! -d "$worktree_path" || "$name" == .* ]]; then
+        die "Worktree not found: ${name}"
+    fi
+    printf '%s\n' "$worktree_path"
+}
+
+# True if the worktree has uncommitted changes or untracked (non-ignored) files.
+wt_is_dirty() {
+    [[ -n "$(git -C "$1" status --porcelain --untracked-files=normal 2>/dev/null)" ]]
+}
+
+# Commits on <branch> that are on no remote and not merged into <base> or the
+# main checkout's HEAD. Deleting the branch would lose them.
+wt_unsaved_commits() {
+    local branch="$1"
+    local base="${2:-}"
+    local ref
+
+    for ref in "$base" HEAD; do
+        if [[ -n "$ref" ]] && git -C "$REPO_ROOT" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null &&
+            git -C "$REPO_ROOT" merge-base --is-ancestor "$branch" "$ref" 2>/dev/null; then
+            echo 0
+            return 0
+        fi
+    done
+    git -C "$REPO_ROOT" rev-list --count "$branch" --not --remotes
+}
+
+wt_tmux_rename() {
+    if [[ -n "${TMUX:-}" ]] && command -v tmux &>/dev/null; then
+        tmux select-pane -T "$1"
+        log_info "Renamed tmux pane to: $1"
+    fi
+}
+
+wt_close_tmux_window() {
+    local branch="$1"
+    local window_name
+    window_name="$(wt_get_repo_name):${branch}"
+
+    if [[ -n "${TMUX:-}" ]] && command -v tmux &>/dev/null; then
+        if tmux list-windows -F '#{window_name}' | grep -qxF "$window_name"; then
+            log_info "Closing tmux window: ${window_name}"
+            tmux kill-window -t "$window_name" 2>/dev/null || true
+        fi
+    fi
+}
+
+#######################################
+# Hooks, file copying, dependency install
+#######################################
+
+wt_run_hook() {
+    local hook_name="$1"
+    local worktree_path="$2"
+    local branch="$3"
+    local hook_file="${REPO_ROOT}/.worktrees/.wt-hooks.d/${hook_name}.sh"
+
+    if [[ -x "$hook_file" ]]; then
+        log_info "Running ${hook_name} hook..."
+        "$hook_file" "$worktree_path" "$branch" >&2 || die "${hook_name} hook failed"
+    fi
+}
+
+# Copy files matching .wt-copy patterns, keeping their path relative to the repo
+# root (config/local.json lands in <worktree>/config/local.json). "**" is supported.
+wt_copy_files() {
+    local worktree_path="$1"
+    local copy_file="${REPO_ROOT}/.worktrees/.wt-copy"
+    local pattern rel
+
+    if [[ ! -f "$copy_file" ]]; then
+        return 0
+    fi
+
+    while IFS= read -r pattern || [[ -n "$pattern" ]]; do
+        pattern="$(trim "$pattern")"
+        if [[ -z "$pattern" || "$pattern" == \#* ]]; then
+            continue
+        fi
+        while IFS= read -r -d '' rel; do
+            case "$rel" in
+                .git | .git/* | .worktrees | .worktrees/*) continue ;;
+            esac
+            mkdir -p "${worktree_path}/$(dirname "$rel")"
+            cp -p "${REPO_ROOT}/${rel}" "${worktree_path}/${rel}"
+            log_info "Copied ${rel}"
+        done < <(
+            cd "$REPO_ROOT" || exit 0
+            shopt -s nullglob globstar
+            IFS=""
+            # shellcheck disable=SC2086 # the pattern must be glob-expanded
+            for f in $pattern; do
+                if [[ -f "$f" ]]; then
+                    printf '%s\0' "${f#./}"
+                fi
+            done
+        )
+    done <"$copy_file"
+}
+
+wt_python_venv_install() {
+    if command -v uv &>/dev/null; then
+        printf 'uv venv --quiet .venv && uv pip install --python .venv/bin/python %s' "$1"
+    else
+        printf 'python3 -m venv .venv && .venv/bin/python -m pip install %s' "$1"
+    fi
+}
+
+# Print the install command for every ecosystem found at the worktree root,
+# joined with " && " (empty when nothing is detected).
+wt_detect_install_command() {
+    local p="$1"
+    local -a cmds=()
+
+    if [[ -f "${p}/package.json" ]]; then
+        if [[ -f "${p}/pnpm-lock.yaml" ]]; then
+            cmds+=("pnpm install")
+        elif [[ -f "${p}/yarn.lock" ]]; then
+            cmds+=("yarn install")
+        elif [[ -f "${p}/bun.lockb" || -f "${p}/bun.lock" ]]; then
+            cmds+=("bun install")
+        elif [[ -f "${p}/package-lock.json" ]]; then
+            cmds+=("npm ci")
+        else
+            cmds+=("npm install")
+        fi
+    fi
+
+    # Python installs go into a per-worktree .venv: a bare "pip install" is
+    # refused outside a virtualenv on PEP 668 systems (Debian/Ubuntu).
+    if [[ -f "${p}/pyproject.toml" ]]; then
+        if [[ -f "${p}/poetry.lock" ]] || grep -qE '^\[tool\.poetry\]' "${p}/pyproject.toml"; then
+            cmds+=("poetry install")
+        elif [[ -f "${p}/uv.lock" ]]; then
+            cmds+=("uv sync")
+        else
+            cmds+=("$(wt_python_venv_install "-e .")")
+        fi
+    elif [[ -f "${p}/requirements.txt" ]]; then
+        cmds+=("$(wt_python_venv_install "-r requirements.txt")")
+    elif [[ -f "${p}/Pipfile" ]]; then
+        cmds+=("pipenv install")
+    fi
+
+    if [[ -f "${p}/Cargo.toml" ]]; then
+        cmds+=("cargo build")
+    fi
+    if [[ -f "${p}/go.mod" ]]; then
+        cmds+=("go mod download")
+    fi
+    if [[ -f "${p}/Gemfile" ]]; then
+        cmds+=("bundle install")
+    fi
+
+    local joined="" cmd
+    for cmd in ${cmds[@]+"${cmds[@]}"}; do
+        joined="${joined:+${joined} && }${cmd}"
+    done
+    printf '%s' "$joined"
+}
+
+# A failed install is reported but does not undo the worktree.
+wt_run_install() {
+    local worktree_path="$1"
+    local cmd="$2"
+    local status=0
+    local -a prefix=()
+
+    if [[ -n "$WT_INSTALL_NICE" ]] && command -v nice &>/dev/null; then
+        prefix=(nice -n "$WT_INSTALL_NICE")
+    fi
+
+    log_info "Running: ${prefix[*]:+${prefix[*]} }${cmd}"
+    (cd "$worktree_path" && ${prefix[@]+"${prefix[@]}"} bash -c "$cmd") >&2 || status=$?
+
+    if [[ $status -eq 0 ]]; then
+        log_success "Dependencies installed"
+    else
+        log_warn "Dependency install failed (exit ${status}). The worktree was created; to retry: cd ${worktree_path} && ${cmd}"
     fi
 }
 
@@ -246,28 +564,36 @@ wt_read_meta() {
 # Commands
 #######################################
 
-wt_init() {
-    local repo_root
-    repo_root="$(wt_find_repo_root)"
-    local worktrees_dir="${repo_root}/.worktrees"
+wt_init_files() {
+    local worktrees_dir="${REPO_ROOT}/.worktrees"
+    local exclude_file hook pattern
 
-    if [[ -d "$worktrees_dir" ]]; then
-        log_warn ".worktrees/ already exists"
-        return 0
-    fi
-
-    # Create directories
     mkdir -p "${worktrees_dir}/.wt-hooks.d"
 
-    # Create default .wt-copy
-    cat > "${worktrees_dir}/.wt-copy" << 'EOF'
-# Files to copy to new worktrees (glob patterns supported)
+    if [[ ! -f "${worktrees_dir}/.wt-copy" ]]; then
+        cat >"${worktrees_dir}/.wt-copy" <<'EOF'
+# Files to copy to new worktrees (glob patterns, relative to the repo root; ** supported)
 .env*
 EOF
+    fi
 
-    # Create hook templates
+    if [[ ! -f "${worktrees_dir}/.wt-config" ]]; then
+        cat >"${worktrees_dir}/.wt-config" <<'EOF'
+# wt settings for this repository: KEY=value, overrides ~/.config/wt/config.
+# Environment variables of the same name override both.
+#
+# WT_AUTO_INSTALL=true      # run the install command in new worktrees
+# WT_INSTALL_COMMAND=""     # use this instead of auto-detection, e.g. "npm ci"
+# WT_INSTALL_NICE=""        # run installs at this niceness (0-19)
+# WT_DEFAULT_BASE=""        # base for new branches, e.g. origin/main (default: current branch)
+# WT_FETCH=false            # git fetch --all --prune before wt new
+# WT_BRANCH_TYPES=""        # e.g. "feature fix docs" to require <type>/ branch names
+EOF
+    fi
+
     for hook in new attach merge; do
-        cat > "${worktrees_dir}/.wt-hooks.d/${hook}.sh" << 'EOF'
+        if [[ ! -f "${worktrees_dir}/.wt-hooks.d/${hook}.sh" ]]; then
+            cat >"${worktrees_dir}/.wt-hooks.d/${hook}.sh" <<'EOF'
 #!/usr/bin/env bash
 # Hook script - receives: $1 = worktree path, $2 = branch name
 worktree_path="$1"
@@ -275,20 +601,35 @@ branch="$2"
 
 # Add your custom logic here
 EOF
-        chmod +x "${worktrees_dir}/.wt-hooks.d/${hook}.sh"
+            chmod +x "${worktrees_dir}/.wt-hooks.d/${hook}.sh"
+        fi
     done
 
-    # Add to .git/info/exclude
-    local exclude_file="${repo_root}/.git/info/exclude"
-    if ! grep -qF ".worktrees/" "$exclude_file" 2>/dev/null; then
-        echo ".worktrees/" >> "$exclude_file"
+    exclude_file="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+    mkdir -p "$(dirname "$exclude_file")"
+    for pattern in ".worktrees/" ".wt-meta.json"; do
+        if ! grep -qxF "$pattern" "$exclude_file" 2>/dev/null; then
+            echo "$pattern" >>"$exclude_file"
+        fi
+    done
+}
+
+wt_init() {
+    if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+        wt_help init
+        return 0
     fi
-    if ! grep -qF ".wt-meta.json" "$exclude_file" 2>/dev/null; then
-        echo ".wt-meta.json" >> "$exclude_file"
+    wt_setup
+
+    if [[ -d "${REPO_ROOT}/.worktrees" ]]; then
+        wt_init_files
+        log_warn ".worktrees/ already exists (added any missing default files)"
+        return 0
     fi
 
-    log_success "Initialized .worktrees/ in ${repo_root}"
-    log_info "Edit .worktrees/.wt-copy to configure files to copy"
+    wt_init_files
+    log_success "Initialized .worktrees/ in ${REPO_ROOT}"
+    log_info "Edit .worktrees/.wt-config for settings, .wt-copy for files to copy"
     log_info "Edit .worktrees/.wt-hooks.d/*.sh to add custom hooks"
 }
 
@@ -296,8 +637,10 @@ wt_new() {
     local branch=""
     local base=""
     local open_tmux=false
+    local fetch=""
+    local install=""
+    local validate=true
 
-    # Parse arguments
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --open)
@@ -305,160 +648,258 @@ wt_new() {
                 shift
                 ;;
             --base)
+                [[ $# -ge 2 ]] || die "--base needs a value"
                 base="$2"
                 shift 2
+                ;;
+            --base=*)
+                base="${1#--base=}"
+                shift
+                ;;
+            --fetch)
+                fetch=true
+                shift
+                ;;
+            --no-fetch)
+                fetch=false
+                shift
+                ;;
+            --install)
+                install=true
+                shift
+                ;;
+            --no-install)
+                install=false
+                shift
+                ;;
+            --no-validate)
+                validate=false
+                shift
+                ;;
+            -h | --help)
+                wt_help new
+                return 0
                 ;;
             -*)
                 die "Unknown option: $1"
                 ;;
             *)
+                [[ -z "$branch" ]] || die "Unexpected argument: $1"
                 branch="$1"
                 shift
                 ;;
         esac
     done
 
-    [[ -z "$branch" ]] && die "Usage: wt new <branch> [--open] [--base <branch>]"
+    [[ -n "$branch" ]] || die "Usage: wt new <branch> [--base <ref>] [--fetch] [--no-install] [--open]"
 
-    # Prevent creating worktrees inside worktrees
     if wt_is_inside_worktree; then
         die "Cannot create worktree from inside another worktree. Run from main repo."
     fi
 
-
-    # Ensure .worktrees/ exists
+    wt_setup
     wt_ensure_init
 
-    local repo_root
-    repo_root="$(wt_find_repo_root)"
+    git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "Invalid branch name: ${branch}"
 
-    # Set base branch
-    if [[ -z "$base" ]]; then
-        base="$(git rev-parse --abbrev-ref HEAD)"
+    if [[ "${fetch:-$WT_FETCH}" == true ]]; then
+        wt_fetch
     fi
 
-    # Derive directory name
-    local dir_name
+    # Existing branches are checked out as they are; only new ones are created from the base.
+    local mode="new"
+    local remote_ref=""
+    if wt_local_branch_exists "$branch"; then
+        mode="local"
+    elif remote_ref="$(wt_find_remote_branch "$branch")"; then
+        mode="remote"
+    elif [[ "$validate" == true ]]; then
+        wt_validate_branch_type "$branch"
+    fi
+
+    if [[ -z "$base" ]]; then
+        base="$WT_DEFAULT_BASE"
+    fi
+    if [[ -z "$base" ]]; then
+        base="$(git -C "$REPO_ROOT" symbolic-ref --short -q HEAD || echo HEAD)"
+    fi
+    if [[ "$mode" == "new" ]] && ! git -C "$REPO_ROOT" rev-parse --verify --quiet "${base}^{commit}" >/dev/null; then
+        die "Base not found: ${base} (try --fetch)"
+    fi
+
+    local dir_name worktree_path
     dir_name="$(wt_branch_to_dir "$branch")"
-    local worktree_path="${repo_root}/.worktrees/${dir_name}"
+    worktree_path="${REPO_ROOT}/.worktrees/${dir_name}"
 
-    # Check if already exists
-    [[ -d "$worktree_path" ]] && die "Worktree already exists: ${dir_name}"
+    if [[ -e "$worktree_path" ]]; then
+        die "Worktree already exists: ${dir_name}"
+    fi
 
-    # Create worktree
-    log_info "Creating worktree: ${dir_name} (branch: ${branch}, base: ${base})"
-    git worktree add -b "$branch" "$worktree_path" "$base"
+    case "$mode" in
+        local)
+            log_info "Creating worktree: ${dir_name} (existing branch: ${branch})"
+            git -C "$REPO_ROOT" worktree add "$worktree_path" "$branch" >&2 ||
+                die "Could not check out ${branch} (is it already checked out elsewhere?)"
+            ;;
+        remote)
+            log_info "Creating worktree: ${dir_name} (branch: ${branch}, tracking ${remote_ref})"
+            git -C "$REPO_ROOT" worktree add --track -b "$branch" "$worktree_path" "$remote_ref" >&2 ||
+                die "Could not create worktree for ${remote_ref}"
+            ;;
+        new)
+            log_info "Creating worktree: ${dir_name} (branch: ${branch}, base: ${base})"
+            # --no-track: a branch started from origin/<base> must not push to <base>.
+            git -C "$REPO_ROOT" worktree add --no-track -b "$branch" "$worktree_path" "$base" >&2 ||
+                die "Could not create worktree for ${branch}"
+            ;;
+    esac
 
-    # Write metadata
-    cat > "${worktree_path}/.wt-meta.json" << EOF
-{
-  "base": "${base}",
-  "created": "$(date -Iseconds)"
-}
-EOF
-
-    # Copy files
+    wt_write_meta "$worktree_path" "$base"
     wt_copy_files "$worktree_path"
 
-    # Auto-detect and run package manager
-    local install_cmd
-    install_cmd="$(wt_detect_package_manager "$worktree_path")"
-    if [[ -n "$install_cmd" ]]; then
-        log_info "Running: ${install_cmd}"
-        (cd "$worktree_path" && eval "$install_cmd")
+    if [[ "${install:-$WT_AUTO_INSTALL}" == true ]]; then
+        local install_cmd="$WT_INSTALL_COMMAND"
+        if [[ -z "$install_cmd" ]]; then
+            install_cmd="$(wt_detect_install_command "$worktree_path")"
+        fi
+        if [[ -n "$install_cmd" ]]; then
+            wt_run_install "$worktree_path" "$install_cmd"
+        fi
     fi
 
-    # Run hook
     wt_run_hook "new" "$worktree_path" "$branch"
 
     log_success "Created worktree: ${dir_name} (from ${base})"
 
-    # Open in tmux if requested
-    if $open_tmux; then
-        wt_tmux_open "$worktree_path" "$branch"
+    if [[ "$open_tmux" == true ]]; then
+        wt_tmux_rename "$(wt_get_repo_name):${branch}"
+        log_success "Opening: ${worktree_path}"
+        # Path on stdout: the shell wrapper cd's into it.
+        printf '%s\n' "$worktree_path"
     else
         log_info "Path: ${worktree_path}"
-        log_info "Use 'wt attach ${dir_name}' to open in tmux"
+        log_info "Use 'wt attach ${dir_name}' to open it"
     fi
 }
 
 wt_list() {
-    local repo_root
-    repo_root="$(wt_find_repo_root)"
-    local worktrees_dir="${repo_root}/.worktrees"
+    local json=false
 
-    if [[ ! -d "$worktrees_dir" ]]; then
-        log_info "No worktrees found. Run 'wt init' first."
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json)
+                json=true
+                shift
+                ;;
+            -h | --help)
+                wt_help list
+                return 0
+                ;;
+            *)
+                die "Unknown option: $1"
+                ;;
+        esac
+    done
+
+    wt_setup
+
+    local -a paths=() branches=()
+    local path branch
+    while IFS=$'\t' read -r path branch; do
+        paths+=("$path")
+        branches+=("$branch")
+    done < <(wt_managed_worktrees)
+
+    local i name base created
+    if [[ "$json" == true ]]; then
+        printf '['
+        for i in "${!paths[@]}"; do
+            name="$(basename "${paths[$i]}")"
+            base="$(wt_read_meta "${paths[$i]}" base)"
+            created="$(wt_read_meta "${paths[$i]}" created)"
+            [[ $i -gt 0 ]] && printf ','
+            printf '\n  {"name": "%s", "branch": "%s", "base": "%s", "created": "%s", "path": "%s"}' \
+                "$(json_escape "$name")" "$(json_escape "${branches[$i]}")" \
+                "$(json_escape "$base")" "$(json_escape "$created")" "$(json_escape "${paths[$i]}")"
+        done
+        if [[ ${#paths[@]} -gt 0 ]]; then
+            printf '\n'
+        fi
+        printf ']\n'
         return 0
     fi
 
-    # Print header
-    printf "${BOLD}%-30s %-40s %-10s %s${NC}\n" "NAME" "BRANCH" "BASE" "PATH"
-    printf "%s\n" "$(printf '%.0s-' {1..100})"
+    if [[ ${#paths[@]} -eq 0 ]]; then
+        log_info "No worktrees found. Create one with 'wt new <branch>'."
+        return 0
+    fi
 
-    # Get worktrees from git
-    local main_worktree
-    main_worktree="$(git worktree list --porcelain | head -1 | cut -d' ' -f2)"
-
-    git worktree list --porcelain | while read -r line; do
-        if [[ "$line" =~ ^worktree ]]; then
-            local path="${line#worktree }"
-            # Skip main worktree and non-.worktrees paths
-            if [[ "$path" == "$main_worktree" ]] || [[ ! "$path" =~ \.worktrees/ ]]; then
-                continue
-            fi
-
-            local name
-            name="$(basename "$path")"
-            local branch
-            branch="$(wt_get_worktree_branch "$path")"
-            local base
-            base="$(wt_read_meta "$path" "base")"
-            [[ -z "$base" ]] && base="-"
-
-            local rel_path
-            rel_path="${path#${repo_root}/}"
-
-            printf "%-30s %-40s %-10s %s\n" "$name" "$branch" "$base" "$rel_path"
-        fi
+    printf "${BOLD}%-30s %-40s %-16s %s${NC}\n" "NAME" "BRANCH" "BASE" "PATH"
+    for i in "${!paths[@]}"; do
+        base="$(wt_read_meta "${paths[$i]}" base)"
+        printf "%-30s %-40s %-16s %s\n" "$(basename "${paths[$i]}")" \
+            "${branches[$i]:-(detached)}" "${base:--}" "${paths[$i]#"${REPO_ROOT}"/}"
     done
 }
 
-wt_attach() {
-    local name="$1"
-    [[ -z "$name" ]] && die "Usage: wt attach <name>"
+wt_path() {
+    local name=""
 
-    local repo_root
-    repo_root="$(wt_find_repo_root)"
-    local worktree_path="${repo_root}/.worktrees/${name}"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h | --help)
+                wt_help path
+                return 0
+                ;;
+            -*)
+                die "Unknown option: $1"
+                ;;
+            *)
+                name="$1"
+                shift
+                ;;
+        esac
+    done
 
-    [[ ! -d "$worktree_path" ]] && die "Worktree not found: ${name}"
-
-    local branch
-    branch="$(wt_get_worktree_branch "$worktree_path")"
-    local repo_name
-    repo_name="$(wt_get_repo_name)"
-    local window_name="${repo_name}:${branch}"
-
-    # Run hook
-    wt_run_hook "attach" "$worktree_path" "$branch"
-
-    # Rename tmux pane if inside tmux
-    if [[ -n "${TMUX:-}" ]]; then
-        tmux select-pane -T "$window_name"
-        log_info "Renamed tmux pane to: ${window_name}" >&2
+    wt_setup
+    if [[ -z "$name" ]]; then
+        printf '%s\n' "$REPO_ROOT"
+    else
+        wt_worktree_path "$name"
     fi
+}
 
-    log_success "Attaching to: ${worktree_path}" >&2
+wt_attach() {
+    local name="${1:-}"
 
-    # Print path to stdout (shell wrapper will cd to it)
+    if [[ "$name" == "-h" || "$name" == "--help" ]]; then
+        wt_help attach
+        return 0
+    fi
+    [[ -n "$name" ]] || die "Usage: wt attach <name>"
+
+    wt_setup
+    local worktree_path branch
+    worktree_path="$(wt_worktree_path "$name")"
+    branch="$(wt_get_worktree_branch "$worktree_path")"
+
+    wt_run_hook "attach" "$worktree_path" "$branch"
+    wt_tmux_rename "$(wt_get_repo_name):${branch}"
+    log_success "Attaching to: ${worktree_path}"
+
+    # Path on stdout: the shell wrapper cd's into it.
     printf '%s\n' "$worktree_path"
 }
 
 wt_detach() {
+    if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+        wt_help detach
+        return 0
+    fi
+
     local repo_root=""
 
-    # Try to detect repo root from PWD (works even if directory was deleted)
+    # Detect the repo root from PWD first: it works even if the worktree was deleted.
     if [[ "$PWD" =~ ^(.+)/\.worktrees/[^/]+(/.*)?$ ]]; then
         repo_root="${BASH_REMATCH[1]}"
     elif wt_is_inside_worktree 2>/dev/null; then
@@ -467,27 +908,33 @@ wt_detach() {
         die "Not inside a worktree"
     fi
 
-    # Verify repo root exists
-    if [[ ! -d "$repo_root" ]]; then
-        die "Repository root not found: ${repo_root}"
-    fi
+    [[ -d "$repo_root" ]] || die "Repository root not found: ${repo_root}"
 
-    local repo_name
-    repo_name="$(basename "$repo_root")"
-
-    # Rename tmux pane if inside tmux
     if [[ -n "${TMUX:-}" ]]; then
         local main_branch
         main_branch="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")"
-        local pane_title="${repo_name}:${main_branch}"
-        tmux select-pane -T "$pane_title"
-        log_info "Renamed tmux pane to: ${pane_title}" >&2
+        wt_tmux_rename "$(basename "$repo_root"):${main_branch}"
     fi
 
-    log_success "Detaching to: ${repo_root}" >&2
-
-    # Print path to stdout (shell wrapper will cd to it)
+    log_success "Detaching to: ${repo_root}"
     printf '%s\n' "$repo_root"
+}
+
+# Commit everything in a worktree, retrying once if pre-commit hooks changed files.
+wt_commit_all() {
+    local worktree_path="$1"
+    local message="$2"
+
+    git -C "$worktree_path" add -A
+    if ! git -C "$worktree_path" commit -m "$message" >&2; then
+        if wt_is_dirty "$worktree_path"; then
+            log_info "Pre-commit hooks modified files, retrying commit..."
+            git -C "$worktree_path" add -A
+            git -C "$worktree_path" commit -m "$message" >&2 || die "Commit failed after retry"
+        else
+            log_info "Nothing to commit after pre-commit hooks ran"
+        fi
+    fi
 }
 
 wt_merge() {
@@ -496,11 +943,12 @@ wt_merge() {
     local no_ff=false
     local keep=false
     local into=""
+    local yes=false
 
-    # Parse arguments
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --message|-m)
+            --message | -m)
+                [[ $# -ge 2 ]] || die "$1 needs a value"
                 message="$2"
                 shift 2
                 ;;
@@ -513,8 +961,17 @@ wt_merge() {
                 shift
                 ;;
             --into)
+                [[ $# -ge 2 ]] || die "--into needs a value"
                 into="$2"
                 shift 2
+                ;;
+            -y | --yes)
+                yes=true
+                shift
+                ;;
+            -h | --help)
+                wt_help merge
+                return 0
                 ;;
             -*)
                 die "Unknown option: $1"
@@ -526,157 +983,116 @@ wt_merge() {
         esac
     done
 
-    [[ -z "$name" ]] && die "Usage: wt merge <name> [--into <branch>] [--message \"msg\"] [--no-ff] [--keep]"
+    [[ -n "$name" ]] || die "Usage: wt merge <name> [--into <branch>] [-m \"msg\"] [--no-ff] [--keep] [-y]"
 
-    local repo_root
-    repo_root="$(wt_find_repo_root)"
-    local worktree_path="${repo_root}/.worktrees/${name}"
-
-    [[ ! -d "$worktree_path" ]] && die "Worktree not found: ${name}"
-
-    local branch
+    wt_setup
+    local worktree_path branch base
+    worktree_path="$(wt_worktree_path "$name")"
     branch="$(wt_get_worktree_branch "$worktree_path")"
-    local base
-    base="$(wt_read_meta "$worktree_path" "base")"
+    base="$(wt_read_meta "$worktree_path" base)"
 
-    [[ -z "$base" ]] && die "Could not determine base branch from metadata"
+    [[ -n "$branch" ]] || die "Worktree ${name} is not on a branch"
+    [[ -n "$base" || -n "$into" ]] || die "Could not determine base branch from metadata (use --into)"
 
-    # Check for uncommitted changes in worktree
     if ! git -C "$worktree_path" diff --quiet || ! git -C "$worktree_path" diff --cached --quiet; then
         log_warn "Worktree has uncommitted changes."
-        if confirm "Commit them before merging?"; then
-            local commit_msg
-            read -r -p "Commit message: " commit_msg
-            [[ -z "$commit_msg" ]] && commit_msg="WIP: uncommitted changes"
-            git -C "$worktree_path" add -A
-            # Try commit, retry once if pre-commit hook modified files
-            if ! git -C "$worktree_path" commit -m "$commit_msg"; then
-                # Pre-commit hooks may have modified files, try adding and committing again
-                if ! git -C "$worktree_path" diff --quiet || ! git -C "$worktree_path" diff --cached --quiet; then
-                    log_info "Pre-commit hooks modified files, retrying commit..."
-                    git -C "$worktree_path" add -A
-                    git -C "$worktree_path" commit -m "$commit_msg" || die "Commit failed after retry"
-                else
-                    log_info "Nothing to commit after pre-commit hooks ran"
-                fi
-            fi
+        if confirm "Commit them before merging?" "$yes"; then
+            wt_commit_all "$worktree_path" "$(ask "Commit message: " "WIP: uncommitted changes")"
             log_success "Changes committed to ${branch}"
         else
             die "Aborting merge. Commit or stash your changes first."
         fi
     fi
 
-    # Check for untracked files
     if [[ -n "$(git -C "$worktree_path" ls-files --others --exclude-standard)" ]]; then
         log_warn "Worktree has untracked files."
-        if confirm "Add and commit them before merging?"; then
-            local commit_msg
-            read -r -p "Commit message: " commit_msg
-            [[ -z "$commit_msg" ]] && commit_msg="WIP: add untracked files"
-            git -C "$worktree_path" add -A
-            # Try commit, retry once if pre-commit hook modified files
-            if ! git -C "$worktree_path" commit -m "$commit_msg"; then
-                if ! git -C "$worktree_path" diff --quiet || ! git -C "$worktree_path" diff --cached --quiet; then
-                    log_info "Pre-commit hooks modified files, retrying commit..."
-                    git -C "$worktree_path" add -A
-                    git -C "$worktree_path" commit -m "$commit_msg" || die "Commit failed after retry"
-                else
-                    log_info "Nothing to commit after pre-commit hooks ran"
-                fi
-            fi
+        if confirm "Add and commit them before merging?" "$yes"; then
+            wt_commit_all "$worktree_path" "$(ask "Commit message: " "WIP: add untracked files")"
             log_success "Untracked files committed to ${branch}"
         else
             log_info "Continuing without untracked files..."
         fi
     fi
 
-    # Run hook
     wt_run_hook "merge" "$worktree_path" "$branch"
 
-    # Determine target branch for merge
-    local target_branch="$base"
+    local target_branch="${into:-$base}"
     local created_new_branch=false
 
     if [[ -n "$into" ]]; then
-        target_branch="$into"
-        # Check if target branch exists
-        if git -C "$repo_root" show-ref --verify --quiet "refs/heads/${into}"; then
+        if wt_local_branch_exists "$into"; then
             log_info "Merging into existing branch: ${into}"
         else
-            # Create new branch from the worktree's base
             log_info "Creating new branch '${into}' from ${base}..."
-            git -C "$repo_root" branch "$into" "$base"
+            git -C "$REPO_ROOT" branch --no-track "$into" "$base" >&2
             created_new_branch=true
         fi
     fi
 
-    # Check what branch is currently checked out in main worktree
     local main_branch
-    main_branch="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD)"
-
+    main_branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD)"
     if [[ "$main_branch" != "$target_branch" ]]; then
         log_info "Switching main worktree to ${target_branch}..."
-        git -C "$repo_root" checkout "$target_branch"
+        git -C "$REPO_ROOT" checkout "$target_branch" >&2 || die "Could not check out ${target_branch} in the main worktree"
     fi
 
-    # Merge from the main worktree
     local merge_success=false
-    if $no_ff; then
+    if [[ "$no_ff" == true ]]; then
         log_info "Merging ${branch} with merge commit..."
-        if git -C "$repo_root" merge --no-ff "$branch"; then
+        if git -C "$REPO_ROOT" merge --no-ff --no-edit "$branch" >&2; then
             merge_success=true
         fi
     else
         log_info "Squash merging ${branch}..."
-        git -C "$repo_root" merge --squash "$branch"
-
-        # Get commit message
-        if [[ -z "$message" ]]; then
-            read -r -p "Commit message: " message
-        fi
-        [[ -z "$message" ]] && message="Merge ${branch}"
-
-        if git -C "$repo_root" commit -m "$message"; then
-            merge_success=true
+        if git -C "$REPO_ROOT" merge --squash "$branch" >&2; then
+            if [[ -z "$message" ]]; then
+                message="$(ask "Commit message: " "Merge ${branch}")"
+            fi
+            if git -C "$REPO_ROOT" commit -m "$message" >&2; then
+                merge_success=true
+            fi
         fi
     fi
 
-    if ! $merge_success; then
-        # If we created a new branch and merge failed, clean it up
-        if $created_new_branch; then
+    if [[ "$merge_success" != true ]]; then
+        if [[ "$created_new_branch" == true ]]; then
             log_warn "Cleaning up newly created branch ${into}..."
-            git -C "$repo_root" checkout "$base" 2>/dev/null
-            git -C "$repo_root" branch -D "$into" 2>/dev/null
+            git -C "$REPO_ROOT" checkout "$base" >/dev/null 2>&1 || true
+            git -C "$REPO_ROOT" branch -D "$into" >/dev/null 2>&1 || true
         fi
         die "Merge/commit failed. Worktree preserved."
     fi
 
     log_success "Merged ${branch} into ${target_branch}"
 
-    # Cleanup unless --keep
-    if ! $keep; then
+    if [[ "$keep" != true ]]; then
         wt_close_tmux_window "$branch"
-
         log_info "Removing worktree..."
-        git worktree remove --force "$worktree_path"
-
+        git -C "$REPO_ROOT" worktree remove --force "$worktree_path" >&2
         log_info "Deleting branch..."
-        git -C "$repo_root" branch -D "$branch"
-
+        git -C "$REPO_ROOT" branch -D "$branch" >&2
         log_success "Cleaned up ${name}"
     fi
 }
 
 wt_rm() {
     local name=""
+    local yes=false
     local force=false
 
-    # Parse arguments
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -y|--yes)
+            -y | --yes)
+                yes=true
+                shift
+                ;;
+            -f | --force)
                 force=true
                 shift
+                ;;
+            -h | --help)
+                wt_help rm
+                return 0
                 ;;
             -*)
                 die "Unknown option: $1"
@@ -688,61 +1104,162 @@ wt_rm() {
         esac
     done
 
-    [[ -z "$name" ]] && die "Usage: wt rm <name> [-y]"
+    [[ -n "$name" ]] || die "Usage: wt rm <name> [-y] [--force]"
 
-    local repo_root
-    repo_root="$(wt_find_repo_root)"
-    local worktree_path="${repo_root}/.worktrees/${name}"
-
-    [[ ! -d "$worktree_path" ]] && die "Worktree not found: ${name}"
-
-    local branch
+    wt_setup
+    local worktree_path branch base
+    worktree_path="$(wt_worktree_path "$name")"
     branch="$(wt_get_worktree_branch "$worktree_path")"
+    base="$(wt_read_meta "$worktree_path" base)"
 
-    # Check if we're inside the worktree being removed
-    local current_dir
-    current_dir="$(pwd)"
-    local need_cd=false
-    if [[ "$current_dir" == "$worktree_path"* ]]; then
-        need_cd=true
-    fi
-
-    # Confirm
-    if ! $force; then
-        if ! confirm "Delete worktree and branch '${branch}'?"; then
-            log_info "Cancelled"
-            return 0
+    if [[ "$force" != true ]]; then
+        if wt_is_dirty "$worktree_path"; then
+            die "Worktree ${name} has uncommitted or untracked changes. Commit/push them, or re-run with --force to discard them."
+        fi
+        if [[ -n "$branch" ]]; then
+            local unsaved
+            unsaved="$(wt_unsaved_commits "$branch" "$base")"
+            if [[ "$unsaved" -gt 0 ]]; then
+                die "Branch ${branch} has ${unsaved} commit(s) that are on no remote and not merged into ${base:-HEAD}. Push them, or re-run with --force to delete anyway."
+            fi
         fi
     fi
 
-    # Close tmux window
+    local need_cd=false
+    if [[ "$PWD" == "$worktree_path" || "$PWD" == "$worktree_path"/* ]]; then
+        need_cd=true
+    fi
+
+    if ! confirm "Delete worktree ${name} and branch '${branch:-(detached)}'?" "$yes"; then
+        log_info "Cancelled"
+        return 0
+    fi
+
     wt_close_tmux_window "$branch"
 
-    # Remove worktree
-    log_info "Removing worktree..." >&2
-    git worktree remove --force "$worktree_path"
+    log_info "Removing worktree..."
+    git -C "$REPO_ROOT" worktree remove --force "$worktree_path" >&2
 
-    # Delete branch (must run from main repo, redirect all output to stderr)
-    log_info "Deleting branch..." >&2
-    { git -C "$repo_root" branch -D "$branch" || true; } >&2 2>&1
-
-    log_success "Removed ${name}" >&2
-
-    # If we were inside the removed worktree, output repo root for cd
-    if $need_cd; then
-        printf '%s\n' "$repo_root"
+    if [[ -n "$branch" ]]; then
+        log_info "Deleting branch..."
+        git -C "$REPO_ROOT" branch -D "$branch" >&2 || log_warn "Could not delete branch ${branch}"
     fi
+
+    log_success "Removed ${name}"
+
+    # Inside the removed worktree: print the repo root for the shell wrapper to cd into.
+    if [[ "$need_cd" == true ]]; then
+        printf '%s\n' "$REPO_ROOT"
+    fi
+}
+
+wt_prune() {
+    local fetch=""
+    local dry_run=false
+    local yes=false
+    local force=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --fetch)
+                fetch=true
+                shift
+                ;;
+            --no-fetch)
+                fetch=false
+                shift
+                ;;
+            -n | --dry-run)
+                dry_run=true
+                shift
+                ;;
+            -y | --yes)
+                yes=true
+                shift
+                ;;
+            -f | --force)
+                force=true
+                shift
+                ;;
+            -h | --help)
+                wt_help prune
+                return 0
+                ;;
+            *)
+                die "Unknown option: $1"
+                ;;
+        esac
+    done
+
+    wt_setup
+
+    if [[ "${fetch:-$WT_FETCH}" == true ]]; then
+        wt_fetch
+    fi
+    git -C "$REPO_ROOT" worktree prune
+
+    # A worktree is stale when its branch's upstream is gone: the branch was
+    # pushed with -u, then merged and deleted on the remote.
+    local -a names=() paths=() branches=()
+    local path branch track name
+    while IFS=$'\t' read -r path branch; do
+        if [[ -z "$branch" ]]; then
+            continue
+        fi
+        track="$(git -C "$REPO_ROOT" for-each-ref --format='%(upstream:track)' "refs/heads/${branch}")"
+        if [[ "$track" != "[gone]" ]]; then
+            continue
+        fi
+        name="$(basename "$path")"
+        if [[ "$force" != true ]] && wt_is_dirty "$path"; then
+            log_warn "Skipping ${name}: upstream is gone but it has uncommitted changes (use --force)"
+            continue
+        fi
+        names+=("$name")
+        paths+=("$path")
+        branches+=("$branch")
+    done < <(wt_managed_worktrees)
+
+    if [[ ${#names[@]} -eq 0 ]]; then
+        log_info "Nothing to prune"
+        return 0
+    fi
+
+    local i
+    log_info "Worktrees whose upstream branch is gone:"
+    for i in "${!names[@]}"; do
+        printf '  %s (%s)\n' "${names[$i]}" "${branches[$i]}" >&2
+    done
+
+    if [[ "$dry_run" == true ]]; then
+        return 0
+    fi
+
+    if ! confirm "Remove ${#names[@]} worktree(s) and their branches?" "$yes"; then
+        log_info "Cancelled"
+        return 0
+    fi
+
+    for i in "${!names[@]}"; do
+        wt_close_tmux_window "${branches[$i]}"
+        git -C "$REPO_ROOT" worktree remove --force "${paths[$i]}" >&2
+        git -C "$REPO_ROOT" branch -D "${branches[$i]}" >/dev/null 2>&1 || log_warn "Could not delete branch ${branches[$i]}"
+        log_success "Removed ${names[$i]}"
+    done
 }
 
 wt_uninstall() {
     local force=false
 
-    # Parse arguments
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -y|--yes)
+            -y | --yes)
                 force=true
                 shift
+                ;;
+            -h | --help)
+                wt_help uninstall
+                return 0
                 ;;
             *)
                 shift
@@ -750,43 +1267,37 @@ wt_uninstall() {
         esac
     done
 
-    if ! $force; then
-        if ! confirm "Uninstall wt? This will remove the script and completions."; then
-            log_info "Cancelled"
-            return 0
-        fi
+    if ! confirm "Uninstall wt? This will remove the script and completions." "$force"; then
+        log_info "Cancelled"
+        return 0
     fi
 
-    # Remove script
     if [[ -f "${WT_INSTALL_DIR}/wt" ]]; then
         rm "${WT_INSTALL_DIR}/wt"
         log_success "Removed ${WT_INSTALL_DIR}/wt"
     fi
 
-    # Remove completion
     if [[ -f "${WT_COMPLETION_DIR}/wt" ]]; then
         rm "${WT_COMPLETION_DIR}/wt"
         log_success "Removed ${WT_COMPLETION_DIR}/wt"
     fi
 
-    # Remove shell wrapper
-    local wrapper_dir="${HOME}/.local/share/wt"
-    if [[ -f "${wrapper_dir}/wt.sh" ]]; then
-        rm "${wrapper_dir}/wt.sh"
-        rmdir "${wrapper_dir}" 2>/dev/null || true
-        log_success "Removed ${wrapper_dir}/wt.sh"
+    if [[ -f "${WT_WRAPPER_DIR}/wt.sh" ]]; then
+        rm "${WT_WRAPPER_DIR}/wt.sh"
+        rmdir "${WT_WRAPPER_DIR}" 2>/dev/null || true
+        log_success "Removed ${WT_WRAPPER_DIR}/wt.sh"
     fi
 
     log_success "wt uninstalled"
     log_info "Note: Remove 'source ~/.local/share/wt/wt.sh' from your .bashrc"
-    log_info "Note: wtp is still installed (npm uninstall -g wtp to remove)"
 }
 
 wt_help() {
     local command="${1:-}"
 
-    if [[ -z "$command" ]]; then
-        cat << EOF
+    case "$command" in
+        "")
+            cat <<EOF
 ${BOLD}wt${NC} - Git Worktree Manager v${WT_VERSION}
 
 ${BOLD}USAGE:${NC}
@@ -794,89 +1305,122 @@ ${BOLD}USAGE:${NC}
 
 ${BOLD}COMMANDS:${NC}
     init              Initialize .worktrees/ structure in a repo
-    new <branch>      Create a new worktree with branch
-    list              List all worktrees
-    attach <name>     Open worktree in tmux
+    new <branch>      Create a worktree (new branch, or check out an existing one)
+    list              List worktrees (--json for scripts)
+    path [name]       Print the absolute path of a worktree (or the repo root)
+    attach <name>     Change to a worktree (with the shell wrapper)
     detach            Return to main repo from worktree
-    merge <name>      Merge worktree branch and cleanup
-    rm <name>         Remove worktree without merging
+    merge <name>      Merge worktree branch locally and clean up
+    rm <name>         Remove worktree and branch without merging
+    prune             Remove worktrees whose upstream branch is gone
     uninstall         Remove wt from system
     help [command]    Show help
 
 ${BOLD}EXAMPLES:${NC}
-    wt init
-    wt new my-feature --open
-    wt list
-    wt attach my-feature
-    wt detach
-    wt merge my-feature --message "Add feature"
-    wt rm abandoned-feature
+    wt new fix/123 --base origin/main --fetch
+    wt new fix/123                    # reopen a branch that already exists
+    wt list --json
+    cd "\$(wt path fix-123)"
+    wt rm fix-123 -y
+    wt prune --fetch -y
+
+${BOLD}CONFIGURATION:${NC}
+    ~/.config/wt/config (user) and .worktrees/.wt-config (repo), KEY=value:
+    WT_AUTO_INSTALL, WT_INSTALL_COMMAND, WT_INSTALL_NICE, WT_DEFAULT_BASE,
+    WT_FETCH, WT_BRANCH_TYPES. Environment variables override both files.
 
 Run 'wt help <command>' for detailed help on a command.
 EOF
-    else
-        case "$command" in
-            init)
-                cat << EOF
+            ;;
+        init)
+            cat <<EOF
 ${BOLD}wt init${NC} - Initialize worktree structure
 
 ${BOLD}USAGE:${NC}
     wt init
 
 ${BOLD}DESCRIPTION:${NC}
-    Creates .worktrees/ directory with:
-    - .wt-copy: File patterns to copy to new worktrees
-    - .wt-hooks.d/: Hook scripts (new.sh, attach.sh, merge.sh)
+    Creates .worktrees/ with:
+    - .wt-config: repo settings (KEY=value, see 'wt help')
+    - .wt-copy: file patterns to copy to new worktrees
+    - .wt-hooks.d/: hook scripts (new.sh, attach.sh, merge.sh)
 
-    Also adds .worktrees/ to .git/info/exclude
+    Adds .worktrees/ and .wt-meta.json to .git/info/exclude.
+    Re-running it adds any missing default files.
 EOF
-                ;;
-            new)
-                cat << EOF
-${BOLD}wt new${NC} - Create a new worktree
+            ;;
+        new)
+            cat <<EOF
+${BOLD}wt new${NC} - Create a worktree
 
 ${BOLD}USAGE:${NC}
-    wt new <branch> [--open] [--base <branch>]
+    wt new <branch> [--base <ref>] [--fetch] [--install|--no-install] [--no-validate] [--open]
 
 ${BOLD}OPTIONS:${NC}
-    --open          Open tmux window with Claude after creation
-    --base <branch> Base branch (default: current branch)
+    --base <ref>       Base for a new branch (default: WT_DEFAULT_BASE, else current branch)
+    --fetch            git fetch --all --prune first (default: WT_FETCH)
+    --no-fetch         Don't fetch even if WT_FETCH=true
+    --install          Run the install command even if WT_AUTO_INSTALL=false
+    --no-install       Skip the install command
+    --no-validate      Skip the WT_BRANCH_TYPES check
+    --open             Print the path on stdout (the shell wrapper cd's) and rename the tmux pane
+
+${BOLD}DESCRIPTION:${NC}
+    If <branch> exists locally it is checked out; if it exists on a remote
+    (origin first) a local tracking branch is created. Otherwise a new branch
+    is created from the base without upstream tracking, so push it with
+    'git push -u origin <branch>'.
+
+    Then: writes .wt-meta.json, copies .wt-copy files (keeping their
+    directories), runs the install command (WT_INSTALL_COMMAND or
+    auto-detected, at WT_INSTALL_NICE if set) and the new.sh hook.
 
 ${BOLD}EXAMPLES:${NC}
-    wt new feature/CD-123/user-auth
-    wt new fix/CD-456/login-bug --open
-    wt new feature/CD-789/api --base main
+    wt new fix/login-bug --base origin/main --fetch
+    wt new feature/api --no-install --open
+    wt new fix/login-bug              # existing branch: check it out
 EOF
-                ;;
-            list)
-                cat << EOF
-${BOLD}wt list${NC} - List all worktrees
+            ;;
+        list)
+            cat <<EOF
+${BOLD}wt list${NC} - List worktrees
 
 ${BOLD}USAGE:${NC}
-    wt list
+    wt list [--json]
 
-${BOLD}OUTPUT:${NC}
-    NAME      BRANCH                   BASE   PATH
-    CD-123    feature/CD-123/api       main   .worktrees/CD-123
+${BOLD}OPTIONS:${NC}
+    --json    JSON array of {name, branch, base, created, path} (absolute paths)
 EOF
-                ;;
-            attach)
-                cat << EOF
-${BOLD}wt attach${NC} - Open worktree in tmux
+            ;;
+        path)
+            cat <<EOF
+${BOLD}wt path${NC} - Print a worktree's absolute path
+
+${BOLD}USAGE:${NC}
+    wt path [name]
+
+${BOLD}DESCRIPTION:${NC}
+    With a name, prints that worktree's path; without, the main repo root.
+    Works from inside any worktree. Fails if the worktree doesn't exist.
+
+${BOLD}EXAMPLE:${NC}
+    cd "\$(wt path my-feature)"
+EOF
+            ;;
+        attach)
+            cat <<EOF
+${BOLD}wt attach${NC} - Change to a worktree
 
 ${BOLD}USAGE:${NC}
     wt attach <name>
 
 ${BOLD}DESCRIPTION:${NC}
-    Changes to the specified worktree directory and
-    renames the tmux pane.
-
-${BOLD}EXAMPLE:${NC}
-    wt attach my-feature
+    Runs the attach.sh hook, renames the tmux pane and prints the path;
+    with the shell wrapper installed your shell changes into it.
 EOF
-                ;;
-            detach)
-                cat << EOF
+            ;;
+        detach)
+            cat <<EOF
 ${BOLD}wt detach${NC} - Return to main repo
 
 ${BOLD}USAGE:${NC}
@@ -885,54 +1429,65 @@ ${BOLD}USAGE:${NC}
 ${BOLD}DESCRIPTION:${NC}
     Returns to the main repository from inside a worktree.
     Does not modify or delete the worktree.
-
-${BOLD}EXAMPLE:${NC}
-    wt detach
 EOF
-                ;;
-            merge)
-                cat << EOF
-${BOLD}wt merge${NC} - Merge worktree branch
+            ;;
+        merge)
+            cat <<EOF
+${BOLD}wt merge${NC} - Merge worktree branch locally
 
 ${BOLD}USAGE:${NC}
-    wt merge <name> [--into <branch>] [--message "msg"] [--no-ff] [--keep]
+    wt merge <name> [--into <branch>] [--message "msg"] [--no-ff] [--keep] [-y]
 
 ${BOLD}OPTIONS:${NC}
-    --into          Target branch to merge into (creates if doesn't exist)
-    --message, -m   Commit message for squash (prompts if not provided)
+    --into          Target branch to merge into (creates it from the base if missing)
+    --message, -m   Commit message for squash (asked for, or "Merge <branch>" without a terminal)
     --no-ff         Use merge commit instead of squash
     --keep          Don't delete worktree/branch after merge
+    -y, --yes       Commit uncommitted/untracked changes without asking
 
 ${BOLD}DESCRIPTION:${NC}
-    By default, merges the worktree branch into its base branch.
-    Use --into to merge into a different existing branch, or to create
-    a new branch from the base and merge into that.
-
-${BOLD}EXAMPLES:${NC}
-    wt merge CD-123 --message "Add user authentication"
-    wt merge CD-456 --no-ff
-    wt merge CD-789 --keep
-    wt merge CD-123 --into feature/release-v2    # Merge into existing branch
-    wt merge CD-456 --into hotfix/urgent-fix     # Create new branch and merge
+    Merges into the main checkout of the base branch. For pull-request
+    workflows push the branch instead and use 'wt rm' or 'wt prune' after
+    the merge.
 EOF
-                ;;
-            rm)
-                cat << EOF
+            ;;
+        rm)
+            cat <<EOF
 ${BOLD}wt rm${NC} - Remove worktree without merging
 
 ${BOLD}USAGE:${NC}
-    wt rm <name> [-y]
+    wt rm <name> [-y] [--force]
 
 ${BOLD}OPTIONS:${NC}
-    -y, --yes   Skip confirmation prompt
+    -y, --yes     Skip the confirmation prompt (required without a terminal)
+    -f, --force   Also remove when there are uncommitted changes or commits
+                  that are on no remote and not merged (they are lost)
 
 ${BOLD}EXAMPLE:${NC}
-    wt rm CD-456-abandoned-feature
-    wt rm CD-789 -y
+    wt rm abandoned-feature -y
 EOF
-                ;;
-            uninstall)
-                cat << EOF
+            ;;
+        prune)
+            cat <<EOF
+${BOLD}wt prune${NC} - Remove worktrees whose upstream branch is gone
+
+${BOLD}USAGE:${NC}
+    wt prune [--fetch] [--dry-run] [-y] [--force]
+
+${BOLD}OPTIONS:${NC}
+    --fetch        git fetch --all --prune first (default: WT_FETCH)
+    -n, --dry-run  Only list what would be removed
+    -y, --yes      Skip the confirmation prompt (required without a terminal)
+    -f, --force    Also remove worktrees with uncommitted changes
+
+${BOLD}DESCRIPTION:${NC}
+    A branch pushed with -u whose remote branch was deleted (for example after
+    its pull request was merged) is reported as gone after a fetch. Its
+    worktree and local branch are removed.
+EOF
+            ;;
+        uninstall)
+            cat <<EOF
 ${BOLD}wt uninstall${NC} - Remove wt from system
 
 ${BOLD}USAGE:${NC}
@@ -940,17 +1495,12 @@ ${BOLD}USAGE:${NC}
 
 ${BOLD}OPTIONS:${NC}
     -y, --yes   Skip confirmation prompt
-
-${BOLD}DESCRIPTION:${NC}
-    Removes wt script and bash completions.
-    Does not remove wtp (use: npm uninstall -g wtp)
 EOF
-                ;;
-            *)
-                die "Unknown command: ${command}"
-                ;;
-        esac
-    fi
+            ;;
+        *)
+            die "Unknown command: ${command}"
+            ;;
+    esac
 }
 
 wt_version() {
@@ -966,43 +1516,24 @@ main() {
     shift || true
 
     case "$command" in
-        init)
-            wt_init "$@"
-            ;;
-        new)
-            wt_new "$@"
-            ;;
-        list|ls)
-            wt_list "$@"
-            ;;
-        attach)
-            wt_attach "$@"
-            ;;
-        detach)
-            wt_detach "$@"
-            ;;
-        merge)
-            wt_merge "$@"
-            ;;
-        rm|remove)
-            wt_rm "$@"
-            ;;
-        uninstall)
-            wt_uninstall "$@"
-            ;;
-        help|--help|-h)
-            wt_help "$@"
-            ;;
-        --version|-v)
-            wt_version
-            ;;
-        "")
-            wt_help
-            ;;
-        *)
-            die "Unknown command: ${command}. Run 'wt help' for usage."
-            ;;
+        init) wt_init "$@" ;;
+        new) wt_new "$@" ;;
+        list | ls) wt_list "$@" ;;
+        path) wt_path "$@" ;;
+        attach) wt_attach "$@" ;;
+        detach) wt_detach "$@" ;;
+        merge) wt_merge "$@" ;;
+        rm | remove) wt_rm "$@" ;;
+        prune) wt_prune "$@" ;;
+        uninstall) wt_uninstall "$@" ;;
+        help | --help | -h) wt_help "$@" ;;
+        --version | -v | version) wt_version ;;
+        "") wt_help ;;
+        *) die "Unknown command: ${command}. Run 'wt help' for usage." ;;
     esac
 }
 
-main "$@"
+# Run only when executed, so tests can source the functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
