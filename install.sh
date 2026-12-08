@@ -39,13 +39,6 @@ die() {
     exit 1
 }
 
-confirm() {
-    local prompt="$1"
-    local response
-    read -r -p "$prompt [y/N] " response
-    [[ "$response" =~ ^[Yy]$ ]]
-}
-
 echo ""
 echo -e "${BOLD}wt installer${NC}"
 echo "============================================"
@@ -119,9 +112,11 @@ if [[ -f "$BASHRC" ]] && grep -qF "wt.sh" "$BASHRC"; then
     log_info "Shell wrapper already in .bashrc"
 else
     log_info "Adding shell wrapper to .bashrc..."
-    echo "" >> "$BASHRC"
-    echo "# wt - Git Worktree Manager" >> "$BASHRC"
-    echo "$WRAPPER_SOURCE" >> "$BASHRC"
+    {
+        echo ""
+        echo "# wt - Git Worktree Manager"
+        echo "$WRAPPER_SOURCE"
+    } >> "$BASHRC"
     log_success "Added to .bashrc"
 fi
 
@@ -136,20 +131,6 @@ if [[ ":$PATH:" != *":${INSTALL_DIR}:"* ]]; then
     echo ""
 fi
 
-# Check for wtp
-if ! command -v wtp &>/dev/null; then
-    echo ""
-    log_warn "wtp is not installed (optional, for advanced features)"
-    if command -v npm &>/dev/null; then
-        if confirm "Install wtp via npm?"; then
-            npm install -g wtp
-            log_success "wtp installed"
-        fi
-    else
-        log_info "Install wtp later: npm install -g wtp"
-    fi
-fi
-
 echo ""
 echo "============================================"
 log_success "Installation complete!"
@@ -157,7 +138,7 @@ echo ""
 echo -e "${BOLD}Quick start:${NC}"
 echo "    cd your-git-repo"
 echo "    wt init                                  # Initialize"
-echo "    wt new feature/TICKET-123/description   # Create worktree"
+echo "    wt new fix/TICKET-123 --base origin/main # Create worktree"
 echo "    wt list                                  # List worktrees"
 echo "    wt help                                  # Full help"
 echo ""

@@ -1,84 +1,95 @@
+# shellcheck shell=bash
 # Bash completion for wt (Git Worktree Manager)
+
+# Names of the worktrees under .worktrees/ of the current repository.
+_wt_worktrees() {
+    local common root
+    common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return
+    root="$(dirname "$common")"
+    if [[ -d "${root}/.worktrees" ]]; then
+        find "${root}/.worktrees" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' 2>/dev/null
+    fi
+}
+
+# Local branches plus remote branches without their remote prefix
+# (wt new checks out an existing branch of that name).
+_wt_branches() {
+    {
+        git for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null
+        git for-each-ref --format='%(refname:lstrip=3)' refs/remotes 2>/dev/null | grep -vx HEAD
+    } | sort -u
+}
+
+# Refs usable as --base.
+_wt_refs() {
+    git for-each-ref --format='%(refname:short)' refs/heads refs/remotes 2>/dev/null
+}
 
 _wt_completions() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="init new list attach merge rm uninstall help"
-    local branch_types="feature/ fix/ docs/ hotfix/ tech-debt/"
+    local commands="init new list path attach detach merge rm prune uninstall help"
 
-    # Get list of worktrees for completion
-    _wt_worktrees() {
-        local repo_root
-        repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" || return
-        local worktrees_dir="${repo_root}/.worktrees"
-        if [[ -d "$worktrees_dir" ]]; then
-            find "$worktrees_dir" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; 2>/dev/null
-        fi
-    }
+    if [[ $cword -eq 1 ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "$commands" -- "$cur")
+        return
+    fi
 
-    case "${cword}" in
-        1)
-            # Complete commands
-            COMPREPLY=($(compgen -W "$commands" -- "$cur"))
+    local cmd="${words[1]}"
+
+    case "$prev" in
+        --base)
+            mapfile -t COMPREPLY < <(compgen -W "$(_wt_refs)" -- "$cur")
+            return
             ;;
-        2)
-            case "${prev}" in
-                new)
-                    # Suggest branch type prefixes
-                    COMPREPLY=($(compgen -W "$branch_types" -- "$cur"))
-                    ;;
-                attach|merge|rm|remove)
-                    # Complete with existing worktree names
-                    COMPREPLY=($(compgen -W "$(_wt_worktrees)" -- "$cur"))
-                    ;;
-                help)
-                    # Complete with command names for help
-                    COMPREPLY=($(compgen -W "$commands" -- "$cur"))
-                    ;;
-                *)
-                    COMPREPLY=()
-                    ;;
-            esac
+        --into)
+            mapfile -t COMPREPLY < <(compgen -W "$(git for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null)" -- "$cur")
+            return
             ;;
-        *)
-            # Handle flags based on command
-            local cmd="${words[1]}"
-            case "$cmd" in
-                new)
-                    case "$prev" in
-                        --base)
-                            # Complete with branch names
-                            COMPREPLY=($(compgen -W "$(git branch --format='%(refname:short)' 2>/dev/null)" -- "$cur"))
-                            ;;
-                        *)
-                            COMPREPLY=($(compgen -W "--open --base" -- "$cur"))
-                            ;;
-                    esac
-                    ;;
-                merge)
-                    case "$prev" in
-                        --message|-m)
-                            # Don't complete, user needs to type message
-                            COMPREPLY=()
-                            ;;
-                        *)
-                            COMPREPLY=($(compgen -W "--message -m --no-ff --keep" -- "$cur"))
-                            ;;
-                    esac
-                    ;;
-                rm|remove)
-                    COMPREPLY=($(compgen -W "-y --yes" -- "$cur"))
-                    ;;
-                uninstall)
-                    COMPREPLY=($(compgen -W "-y --yes" -- "$cur"))
-                    ;;
-                *)
-                    COMPREPLY=()
-                    ;;
-            esac
+        --message | -m)
+            COMPREPLY=()
+            return
             ;;
     esac
+
+    local flags=""
+    case "$cmd" in
+        new)
+            flags="--base --fetch --no-fetch --install --no-install --no-validate --open"
+            if [[ "$cur" != -* ]]; then
+                mapfile -t COMPREPLY < <(compgen -W "$(_wt_branches)" -- "$cur")
+                return
+            fi
+            ;;
+        list | ls) flags="--json" ;;
+        path | attach)
+            if [[ $cword -eq 2 ]]; then
+                mapfile -t COMPREPLY < <(compgen -W "$(_wt_worktrees)" -- "$cur")
+                return
+            fi
+            ;;
+        merge)
+            flags="--into --message -m --no-ff --keep -y --yes"
+            ;;
+        rm | remove)
+            flags="-y --yes -f --force"
+            ;;
+        prune) flags="--fetch --no-fetch -n --dry-run -y --yes -f --force" ;;
+        uninstall) flags="-y --yes" ;;
+        help)
+            mapfile -t COMPREPLY < <(compgen -W "$commands" -- "$cur")
+            return
+            ;;
+    esac
+
+    if [[ "$cur" == -* || -z "$flags" ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "$flags" -- "$cur")
+    elif [[ "$cmd" == merge || "$cmd" == rm || "$cmd" == remove ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "$(_wt_worktrees)" -- "$cur")
+    else
+        mapfile -t COMPREPLY < <(compgen -W "$flags" -- "$cur")
+    fi
 }
 
 complete -F _wt_completions wt

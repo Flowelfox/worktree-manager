@@ -1,33 +1,33 @@
+# shellcheck shell=bash
 # wt shell wrapper - source this in your .bashrc
-# This wrapper allows 'wt attach', 'wt new --open', and 'wt rm' to change directory
+# Lets 'wt attach', 'wt detach', 'wt new --open' and 'wt rm' change your shell's directory:
+# wt prints the target path on stdout (all messages go to stderr).
 
 wt() {
+    local path
     case "$1" in
-        attach)
-            local path
+        attach | detach)
             path="$(command wt "$@")" || return $?
-            [[ -n "$path" && -d "$path" ]] && cd "$path"
+            if [[ -n "$path" && -d "$path" ]]; then
+                cd "$path" || return
+            fi
             ;;
         new)
-            # Check if --open flag is present
             if [[ " $* " =~ " --open " ]]; then
-                local path
                 path="$(command wt "$@")" || return $?
-                [[ -n "$path" && -d "$path" ]] && cd "$path"
+                if [[ -n "$path" && -d "$path" ]]; then
+                    cd "$path" || return
+                fi
             else
                 command wt "$@"
             fi
             ;;
-        rm|remove)
-            # rm outputs repo root if we were inside the removed worktree
-            local path
+        rm | remove)
+            # rm prints the repo root only if we were inside the removed worktree
             path="$(command wt "$@")" || return $?
-            [[ -n "$path" && -d "$path" ]] && cd "$path"
-            ;;
-        detach)
-            local path
-            path="$(command wt "$@")" || return $?
-            [[ -n "$path" && -d "$path" ]] && cd "$path"
+            if [[ -n "$path" && -d "$path" ]]; then
+                cd "$path" || return
+            fi
             ;;
         *)
             command wt "$@"
